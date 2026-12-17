@@ -1,8 +1,8 @@
 /**
- * Retail POS v2.107 — Google Sheets state backend (compact commits and selective reporting).
+ * Retail POS v2.112 — Google Sheets state backend (includes safe Undo Void).
  * Add this file to the EXISTING Apps Script project. In authenticated doPost,
  * AFTER lock.waitLock(10000), dispatch:
- *   if (['posLoad','posInitialize','posCommit'].includes(req.action)) {
+ *   if (['posLoad','posInitialize','posCommit','undoVoidOrder'].includes(req.action)) {
  *     return json_(posBackend_(req));
  *   }
  * All functions end in _ so they are private to Google Apps Script.
@@ -113,6 +113,32 @@ function posMergeCustomer_(ss,db){
   }
   return changed;
 }
+// Called only from the existing authenticated, locked doPost dispatcher.
+function posUndoOnlineVoid_(ss,req){
+  const id=String(req.id||''),ref=String(req.transactionRef||''),expected=String(req.expectedVoidedAt||'');
+  if(!/^PO-[a-zA-Z0-9-]+$/.test(id)||!ref||!expected||!Number.isSafeInteger(req.expectedPaid)||req.expectedPaid<0)throw Error('Invalid Undo Void order reference.');
+  const matches=posRemoteRows_(ss).filter(r=>String(r.v[0])===id);
+  if(matches.length>1)throw Error('Duplicate online order ID: '+id);
+  if(!matches.length){if(req.allowMissing===true)return {success:true,notPublished:true};throw Error('Published customer order not found: '+id)}
+  const r=matches[0],o=r.order;
+  if(posRef_(o)!==ref||o.originalPreorderId||o.archivedPreorderAt)throw Error('Order reference mismatch or archived order: '+id);
+  if(o.paid!==req.expectedPaid)throw Error('Online payment total differs from the POS. Reconcile payments before undoing the void.');
+  const customer=r.v[4]?JSON.parse(r.v[4]):null;
+  if(customer&&(!customer.name||!customer.email||!customer.phone))throw Error('Online customer details need verification.');
+  const restoredStatus=customer?'Confirmed':'Awaiting customer';
+  if(r.v[5]==='Voided'){
+    if(o.status!=='Voided'||String(o.voidedAt||'')!==expected)throw Error('The online void has changed. Verify the order before retrying.');
+    o.voidHistory=Array.isArray(o.voidHistory)?o.voidHistory:[];
+    o.voidHistory.push({voidedAt:o.voidedAt,voidReason:o.voidReason||'',undoneAt:new Date().toISOString()});
+    o.status='Open';delete o.voidedAt;delete o.voidReason;
+    const sh=ss.getSheetByName(SHEET_NAME);
+    sh.getRange(r.row,4,1,3).setValues([[JSON.stringify(o),r.v[4],restoredStatus]]);
+    SpreadsheetApp.flush();
+  }else if(r.v[5]!==restoredStatus||o.status==='Voided'||!(o.voidHistory||[]).some(v=>String(v.voidedAt||'')===expected&&v.undoneAt)){
+    throw Error('The online order is not the same voided record. Verify it before retrying.');
+  }
+  return {success:true,status:restoredStatus,customer,emailStatus:r.v[7],paid:o.paid,...(r.v[1]?{url:ScriptApp.getService().getUrl()+'?token='+encodeURIComponent(r.v[1])}:{})};
+}
 function posCheckRemote_(ss,old,next,operation){
   const remote=posRemoteRows_(ss),prev=new Map((old?.preorders||[]).map(o=>[o.id,o])),current=new Map((next.preorders||[]).map(o=>[o.id,o]));
   if(operation==='initialize'){
@@ -121,10 +147,10 @@ function posCheckRemote_(ss,old,next,operation){
   if(operation==='resetPreorderNumbering'){
     for(const r of remote)if(/^PO-/i.test(String(r.v[0]))&&r.v[5]!=='Voided')throw Error('Online pre-order '+r.v[0]+' has not been voided; reset blocked.');
   }else if(operation!=='clearOrders'){
-    for(const o of next.preorders||[]){if(!/^PO-/i.test(o.id))continue;const r=remote.find(x=>String(x.v[0])===o.id);if(r&&posRef_(r.order)!==posRef_(o))throw Error('Online pre-order ID '+o.id+' already belongs to another order. Archive old voided IDs before retrying.');if(r&&r.v[5]==='Voided'&&o.status!=='Voided')throw Error('Online pre-order '+o.id+' is voided; refresh and reconcile before saving.')}
+    for(const o of next.preorders||[]){if(!/^PO-/i.test(o.id))continue;const r=remote.find(x=>String(x.v[0])===o.id);if(r&&posRef_(r.order)!==posRef_(o))throw Error('Online pre-order ID '+o.id+' already belongs to another order. Archive old voided IDs before retrying.');if(r&&r.v[5]==='Voided'&&o.status!=='Voided'&&!(operation==='undoVoid'&&prev.get(o.id)?.status==='Voided'&&o.status==='Open'))throw Error('Online pre-order '+o.id+' is voided; refresh and reconcile before saving.')}
   }
   if(operation==='clearOrders'&&(next.sales.length||(next.preorders||[]).some(o=>o.orderType!=='prebook'&&!/^PB-/i.test(o.id))))throw Error('Clear-all request still contains sales or pre-orders.');
-  const sh=ss.getSheetByName(SHEET_NAME);if(!sh)return;
+  const sh=ss.getSheetByName(SHEET_NAME);if(!sh){if(operation==='undoVoid'&&(next.preorders||[]).some(o=>prev.get(o.id)?.status==='Voided'&&o.status==='Open'&&o.remote&&o.customerUrl))throw Error('Published customer order sheet not found.');return}
   if(operation==='clearOrders'){if(sh.getLastRow()>1)sh.getRange(2,1,sh.getLastRow()-1,sh.getLastColumn()).clearContent();SpreadsheetApp.flush();return}
   if(operation==='resetPreorderNumbering'){
     const used=new Set([...remote.map(r=>String(r.v[0])),...current.keys()]);
@@ -133,6 +159,15 @@ function posCheckRemote_(ss,old,next,operation){
       let id=local?.id||'VOID-'+oldId,n=2;while(remote.some(x=>x!==r&&String(x.v[0])===id)||!local&&used.has(id))id='VOID-'+oldId+'-'+n++;
       used.add(id);r.order.originalPreorderId=oldId;r.order.id=id;r.order.archivedPreorderAt=local?.archivedPreorderAt||new Date().toISOString();r.v[0]=id;r.v[3]=JSON.stringify(r.order);sh.getRange(r.row,1,1,8).setValues([r.v]);
     }SpreadsheetApp.flush();return;
+  }
+  if(operation==='undoVoid'){
+    const reopened=(next.preorders||[]).filter(o=>prev.get(o.id)?.status==='Voided'&&o.status!=='Voided');
+    if(reopened.length>1)throw Error('Undo one pre-order at a time.');
+    for(const o of reopened){
+      const before=prev.get(o.id),row=remote.find(r=>String(r.v[0])===o.id);
+      if(o.status!=='Open'||before.originalPreorderId||before.archivedPreorderAt||o.originalPreorderId||o.archivedPreorderAt||posRef_(before)!==posRef_(o)||before.paid!==o.paid)throw Error('Invalid archived or changed pre-order restoration.');
+      if(before.remote||row)posUndoOnlineVoid_(ss,{id:o.id,transactionRef:posRef_(o),expectedVoidedAt:before.voidedAt,expectedPaid:before.paid,allowMissing:!before.customerUrl});
+    }
   }
   let touched=false;
   for(const o of next.preorders||[]){const oldOrder=prev.get(o.id);if(o.status!=='Voided'||!oldOrder||oldOrder.status==='Voided')continue;const r=remote.find(x=>String(x.v[0])===o.id);if(!r)continue;if(posRef_(r.order)!==posRef_(o))throw Error('Order reference mismatch: '+o.id);r.order.status='Voided';r.order.voidedAt=o.voidedAt;r.order.voidReason=o.voidReason;sh.getRange(r.row,4,1,3).setValues([[JSON.stringify(r.order),r.v[4],'Voided']]);touched=true;}
@@ -175,10 +210,10 @@ function posPatch_(base,patch){
   }
   return posValidate_(next);
 }
-function posResponse_(state,extra){return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:!!state,revision:state?.revision||0,...(state?{db:state.db}:{}),...extra}}
+function posResponse_(state,extra){return {success:true,schema:POS_SCHEMA_,patchVersion:1,undoVoidVersion:1,initialized:!!state,revision:state?.revision||0,...(state?{db:state.db}:{}),...extra}}
 function posProjectSafely_(ss,s,previous){try{posViews_(ss,s,previous);return ''}catch(e){return 'Saved to POS State; reporting tabs need repair: '+e.message}}
 function posBackend_(req){
-  const ss=SpreadsheetApp.openById(SHEET_ID);let state=posRead_(ss);
+  const ss=SpreadsheetApp.openById(SHEET_ID);if(req.action==='undoVoidOrder')return posUndoOnlineVoid_(ss,req);let state=posRead_(ss);
   if(req.action==='posLoad'){
     if(!state)return posResponse_(null,{mutationApplied:false});
     const previous=state,db=JSON.parse(JSON.stringify(state.db));
@@ -187,7 +222,7 @@ function posBackend_(req){
       state=posWriteState_(ss,state,db,Utilities.getUuid(),'Customer form','customerSync',posChanges_(state.db,db));
     }
     const warning=posProjectSafely_(ss,state,previous===state?null:previous);
-    if(req.revision===state.revision)return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:true,revision:state.revision,notModified:true,warning};
+    if(req.revision===state.revision)return {success:true,schema:POS_SCHEMA_,patchVersion:1,undoVoidVersion:1,initialized:true,revision:state.revision,notModified:true,warning};
     return posResponse_(state,{warning,mutationApplied:!!req.mutationId&&(state.mutationId===req.mutationId||posFindMutation_(ss,req.mutationId))});
   }
   if(!['posInitialize','posCommit'].includes(req.action))throw Error('Unknown POS action');
@@ -206,6 +241,6 @@ function posBackend_(req){
   const saved=posWriteState_(ss,state,next,req.mutationId,device,op,posChanges_(state?.db,next));
   if(op==='clearOrders'&&state){const sh=ss.getSheetByName(state.name);if(sh)sh.clearContents();SpreadsheetApp.flush()}
   const warning=posProjectSafely_(ss,saved,state);
-  if(compact&&!merged)return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:true,revision:saved.revision,mutationId:saved.mutationId,applied:true,patchAccepted:true,warning};
+  if(compact&&!merged)return {success:true,schema:POS_SCHEMA_,patchVersion:1,undoVoidVersion:1,initialized:true,revision:saved.revision,mutationId:saved.mutationId,applied:true,patchAccepted:true,warning};
   return posResponse_(saved,{applied:true,warning});
 }
