@@ -1,5 +1,5 @@
 /**
- * Retail POS v2.104 — Google Sheets state backend.
+ * Retail POS v2.107 — Google Sheets state backend (compact commits and selective reporting).
  * Add this file to the EXISTING Apps Script project. In authenticated doPost,
  * AFTER lock.waitLock(10000), dispatch:
  *   if (['posLoad','posInitialize','posCommit'].includes(req.action)) {
@@ -54,7 +54,7 @@ function posWriteView_(ss,name,header,rows){
   if(sh.getMaxColumns()<header.length)sh.insertColumnsAfter(sh.getMaxColumns(),header.length-sh.getMaxColumns());
   sh.getRange(1,1,values.length,header.length).setValues(values);
   if(old>values.length)sh.getRange(values.length+1,1,old-values.length,Math.max(header.length,sh.getLastColumn())).clearContent();
-  sh.setFrozenRows(1);
+  if(sh.getFrozenRows()!==1)sh.setFrozenRows(1);
 }
 function posAudit_(ss,s){
   const sh=posSheet_(ss,'POS Audit Log');
@@ -63,20 +63,25 @@ function posAudit_(ss,s){
   if(last>1&&sh.getRange(2,2,last-1,1).createTextFinder(s.mutationId).matchEntireCell(true).findNext())return;
   sh.appendRow([s.revision,s.mutationId,s.date,posSafeCell_(s.device),posSafeCell_(s.operation),posSafeCell_(s.changes)]);
 }
-function posViews_(ss,s){
+function posViews_(ss,s,previous){
+  const props=PropertiesService.getScriptProperties(),viewKey='RETAIL_POS_VIEW_REVISION',projected=props.getProperty(viewKey);
+  if(projected===String(s.revision))return;
   posAudit_(ss,s);
-  const props=PropertiesService.getScriptProperties(),viewKey='RETAIL_POS_VIEW_REVISION';
-  if(props.getProperty(viewKey)===String(s.revision))return;
+  // Only use incremental projections when every previous view was confirmed. If a save
+  // was interrupted, a later request rebuilds all views before another write is allowed.
+  const old=previous&&projected===String(previous.revision)?previous.db:null;
+  const changed=k=>!old||JSON.stringify(old[k])!==JSON.stringify(s.db[k]);
+  const productsChanged=changed('products'),salesChanged=changed('sales'),ordersChanged=changed('preorders');
   const d=s.db,po=d.preorders||[],rm=n=>Number(n||0)/100,packing=o=>o.voidedAt||o.status==='Voided'?'Voided':o.packedAt?'Complete':'To pack',rev=s.revision;
-  posWriteView_(ss,'POS Products',['Barcode','Product','Category','Price (RM)','Stock','Track stock','Image','Updated at','Revision'],d.products.map(p=>[p.barcode,p.name,p.category,rm(p.price),p.stock,p.trackStock!==false,p.image&&p.image.startsWith('data:')?'Embedded image (POS State)':p.image,p.updatedAt,rev]));
-  posWriteView_(ss,'POS Sales',['Transaction ID','Date','Event','Method','Total (RM)','Paid (RM)','Balance (RM)','Status','Void reason','Pre-order ID','Packing','Packing completed at','Revision'],d.sales.map(o=>[o.id,o.date,o.eventName,o.payment,rm(o.total),rm(o.paid??o.total),rm(o.total-(o.paid??o.total)),o.voidedAt?'Voided':'Completed',o.voidReason,o.preorderId,o.items.some(i=>!i.preorder)?packing(o):'',o.packedAt,rev]));
-  posWriteView_(ss,'POS Sales Items',['Transaction ID','Barcode','Product','Category','Quantity','Unit price (RM)','Line total (RM)','Order type','Revision'],d.sales.flatMap(o=>o.items.map(i=>[o.id,i.barcode,i.name,i.category,i.qty,rm(i.price),rm(i.price*i.qty),i.preorder?'Pre-order':'In-store',rev])));
-  posWriteView_(ss,'POS Pre-Orders',['Order ID','Original ID','Date','Customer','Email','Phone','Method','Address','Total (RM)','Paid (RM)','Balance (RM)','Order status','Packing','Voided at','Archive date','Items','Revision'],po.map(o=>[o.id,o.originalPreorderId,o.date,o.name,o.email,o.phone,o.method,o.address,rm(o.total),rm(o.paid),rm(o.total-o.paid),o.status,packing(o),o.voidedAt,o.archivedPreorderAt,JSON.stringify(o.items),rev]));
-  posWriteView_(ss,'POS Payments',['Reference','Order type','Payment ID','Date','Method','Payment (RM)','Receipt status','Voided','Revision'],[...d.sales.map(o=>[o.id,'Checkout',o.transactionRef||o.id,o.date,o.payment,rm(o.initialPaid??((o.paid??o.total)-(po.find(p=>p.id===o.preorderId)?.payments||[]).filter(p=>p.id).reduce((n,p)=>n+Number(p.amount||0),0))),'',!!o.voidedAt,rev]),...po.flatMap(o=>(o.payments||[]).filter(p=>!o.checkoutSale||p.id).map(p=>[o.id,'Pre-order',p.id||'',p.date,p.method,rm(p.amount),p.syncPending?'Pending sync':p.emailStatus,o.status==='Voided',rev]))]);
-  posWriteView_(ss,'POS Packing',['Reference','Order type','Packing status','Completed at','Items','Revision'],[...d.sales.filter(o=>o.items.some(i=>!i.preorder)).map(o=>[o.id,'In-store',packing(o),o.packedAt,JSON.stringify(o.items.filter(i=>!i.preorder)),rev]),...po.map(o=>[o.id,'Pre-order',packing(o),o.packedAt,JSON.stringify(o.items),rev])]);
+  if(productsChanged)posWriteView_(ss,'POS Products',['Barcode','Product','Category','Price (RM)','Stock','Track stock','Image','Updated at','Revision'],d.products.map(p=>[p.barcode,p.name,p.category,rm(p.price),p.stock,p.trackStock!==false,p.image&&p.image.startsWith('data:')?'Embedded image (POS State)':p.image,p.updatedAt,rev]));
+  if(salesChanged)posWriteView_(ss,'POS Sales',['Transaction ID','Date','Event','Method','Total (RM)','Paid (RM)','Balance (RM)','Status','Void reason','Pre-order ID','Packing','Packing completed at','Revision'],d.sales.map(o=>[o.id,o.date,o.eventName,o.payment,rm(o.total),rm(o.paid??o.total),rm(o.total-(o.paid??o.total)),o.voidedAt?'Voided':'Completed',o.voidReason,o.preorderId,o.items.some(i=>!i.preorder)?packing(o):'',o.packedAt,rev]));
+  if(salesChanged)posWriteView_(ss,'POS Sales Items',['Transaction ID','Barcode','Product','Category','Quantity','Unit price (RM)','Line total (RM)','Order type','Revision'],d.sales.flatMap(o=>o.items.map(i=>[o.id,i.barcode,i.name,i.category,i.qty,rm(i.price),rm(i.price*i.qty),i.preorder?'Pre-order':'In-store',rev])));
+  if(ordersChanged)posWriteView_(ss,'POS Pre-Orders',['Order ID','Original ID','Date','Customer','Email','Phone','Method','Address','Total (RM)','Paid (RM)','Balance (RM)','Order status','Packing','Voided at','Archive date','Items','Revision'],po.map(o=>[o.id,o.originalPreorderId,o.date,o.name,o.email,o.phone,o.method,o.address,rm(o.total),rm(o.paid),rm(o.total-o.paid),o.status,packing(o),o.voidedAt,o.archivedPreorderAt,JSON.stringify(o.items),rev]));
+  if(salesChanged||ordersChanged)posWriteView_(ss,'POS Payments',['Reference','Order type','Payment ID','Date','Method','Payment (RM)','Receipt status','Voided','Revision'],[...d.sales.map(o=>[o.id,'Checkout',o.transactionRef||o.id,o.date,o.payment,rm(o.initialPaid??((o.paid??o.total)-(po.find(p=>p.id===o.preorderId)?.payments||[]).filter(p=>p.id).reduce((n,p)=>n+Number(p.amount||0),0))),'',!!o.voidedAt,rev]),...po.flatMap(o=>(o.payments||[]).filter(p=>!o.checkoutSale||p.id).map(p=>[o.id,'Pre-order',p.id||'',p.date,p.method,rm(p.amount),p.syncPending?'Pending sync':p.emailStatus,o.status==='Voided',rev]))]);
+  if(salesChanged||ordersChanged)posWriteView_(ss,'POS Packing',['Reference','Order type','Packing status','Completed at','Items','Revision'],[...d.sales.filter(o=>o.items.some(i=>!i.preorder)).map(o=>[o.id,'In-store',packing(o),o.packedAt,JSON.stringify(o.items.filter(i=>!i.preorder)),rev]),...po.map(o=>[o.id,'Pre-order',packing(o),o.packedAt,JSON.stringify(o.items),rev])]);
   const discountKeys=['unifiedPromos','unifiedOverlap','preorderVouchers','productPromotions','promotions'];
-  posWriteView_(ss,'POS Discounts',['Configuration','Rule / value','Revision'],discountKeys.filter(k=>k in d).flatMap(k=>Array.isArray(d[k])?d[k].map(v=>[k,JSON.stringify(v),rev]):[[k,JSON.stringify(d[k]),rev]]));
-  posWriteView_(ss,'POS Settings',['Setting','Value','Revision'],Object.keys(d).filter(k=>!['products','sales','preorders',...discountKeys].includes(k)).map(k=>[k,JSON.stringify(d[k]),rev]));
+  if(discountKeys.some(changed))posWriteView_(ss,'POS Discounts',['Configuration','Rule / value','Revision'],discountKeys.filter(k=>k in d).flatMap(k=>Array.isArray(d[k])?d[k].map(v=>[k,JSON.stringify(v),rev]):[[k,JSON.stringify(d[k]),rev]]));
+  if(!old||[...new Set([...Object.keys(old),...Object.keys(d)])].filter(k=>!['products','sales','preorders',...discountKeys].includes(k)).some(changed))posWriteView_(ss,'POS Settings',['Setting','Value','Revision'],Object.keys(d).filter(k=>!['products','sales','preorders',...discountKeys].includes(k)).map(k=>[k,JSON.stringify(d[k]),rev]));
   SpreadsheetApp.flush();props.setProperty(viewKey,String(rev));
 }
 function posChanges_(old,next){
@@ -94,6 +99,7 @@ function posRemoteRows_(ss){
   return sh.getRange(2,1,sh.getLastRow()-1,8).getValues().map((v,i)=>({v,row:i+2,order:v[3]?JSON.parse(v[3]):null})).filter(r=>r.v[0]&&r.order);
 }
 function posMergeCustomer_(ss,db){
+  if(!(db.preorders||[]).length)return false;
   let changed=false;
   const rem=new Map(posRemoteRows_(ss).map(r=>[String(r.v[0]),r]));
   for(const o of db.preorders||[]){
@@ -128,23 +134,60 @@ function posCheckRemote_(ss,old,next,operation){
       used.add(id);r.order.originalPreorderId=oldId;r.order.id=id;r.order.archivedPreorderAt=local?.archivedPreorderAt||new Date().toISOString();r.v[0]=id;r.v[3]=JSON.stringify(r.order);sh.getRange(r.row,1,1,8).setValues([r.v]);
     }SpreadsheetApp.flush();return;
   }
-  for(const o of next.preorders||[]){const oldOrder=prev.get(o.id);if(o.status!=='Voided'||!oldOrder||oldOrder.status==='Voided')continue;const r=remote.find(x=>String(x.v[0])===o.id);if(!r)continue;if(posRef_(r.order)!==posRef_(o))throw Error('Order reference mismatch: '+o.id);r.order.status='Voided';r.order.voidedAt=o.voidedAt;r.order.voidReason=o.voidReason;sh.getRange(r.row,4,1,3).setValues([[JSON.stringify(r.order),r.v[4],'Voided']]);}
-  SpreadsheetApp.flush();
+  let touched=false;
+  for(const o of next.preorders||[]){const oldOrder=prev.get(o.id);if(o.status!=='Voided'||!oldOrder||oldOrder.status==='Voided')continue;const r=remote.find(x=>String(x.v[0])===o.id);if(!r)continue;if(posRef_(r.order)!==posRef_(o))throw Error('Order reference mismatch: '+o.id);r.order.status='Voided';r.order.voidedAt=o.voidedAt;r.order.voidReason=o.voidReason;sh.getRange(r.row,4,1,3).setValues([[JSON.stringify(r.order),r.v[4],'Voided']]);touched=true;}
+  if(touched)SpreadsheetApp.flush();
 }
 function posFindMutation_(ss,id){const sh=ss.getSheetByName('POS Audit Log');return !!(sh&&sh.getLastRow()>1&&sh.getRange(2,2,sh.getLastRow()-1,1).createTextFinder(id).matchEntireCell(true).findNext())}
-function posResponse_(state,extra){return {success:true,schema:POS_SCHEMA_,initialized:!!state,revision:state?.revision||0,...(state?{db:state.db}:{}),...extra}}
-function posProjectSafely_(ss,s){try{posViews_(ss,s);return ''}catch(e){return 'Saved to POS State; reporting tabs need repair: '+e.message}}
+function posPatch_(base,patch){
+  if(!patch||!Array.isArray(patch.set)||!Array.isArray(patch.drop)||!Array.isArray(patch.tables))throw Error('Invalid compact POS commit');
+  const next=JSON.parse(JSON.stringify(base)),keys={products:'barcode',sales:'id',preorders:'id'},own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+  const validKey=k=>typeof k==='string'&&k.length>0&&!['__proto__','prototype','constructor'].includes(k);
+  function fields(obj,set,drop,protectedKey){
+    if(!Array.isArray(set)||!Array.isArray(drop))throw Error('Invalid compact POS field updates');
+    for(const k of drop){if(!validKey(k)||k===protectedKey)throw Error('Invalid compact POS field');delete obj[k]}
+    for(const entry of set){if(!Array.isArray(entry)||entry.length!==2||!validKey(entry[0])||entry[0]===protectedKey)throw Error('Invalid compact POS field');obj[entry[0]]=entry[1]}
+  }
+  fields(next,patch.set,patch.drop);
+  const seen=new Set();
+  for(const table of patch.tables){
+    if(!table||!own(keys,table.name)||seen.has(table.name)||!Array.isArray(next[table.name])||!Array.isArray(table.rows))throw Error('Invalid compact POS table');
+    seen.add(table.name);
+    const key=keys[table.name],map=new Map(next[table.name].map(r=>[r[key],r])),updates=new Set();
+    for(const u of table.rows){
+      if(!u||typeof u.id!=='string'||!u.id||updates.has(u.id))throw Error('Invalid compact POS row');
+      updates.add(u.id);
+      if(own(u,'replace')){
+        if(!u.replace||u.replace[key]!==u.id||map.has(u.id))throw Error('Invalid compact POS insert');
+        map.set(u.id,u.replace);
+      }else{
+        const row=map.get(u.id);if(!row)throw Error('Compact POS row not found');
+        fields(row,u.set,u.drop,key);
+      }
+    }
+    if(own(table,'order')){
+      if(!Array.isArray(table.order)||new Set(table.order).size!==table.order.length||table.order.some(id=>typeof id!=='string'||!map.has(id))||[...updates].some(id=>!table.order.includes(id)))throw Error('Invalid compact POS row order');
+      next[table.name]=table.order.map(id=>map.get(id));
+    }else{
+      if(map.size!==next[table.name].length)throw Error('Compact POS insertion needs row order');
+      next[table.name]=next[table.name].map(r=>map.get(r[key]));
+    }
+  }
+  return posValidate_(next);
+}
+function posResponse_(state,extra){return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:!!state,revision:state?.revision||0,...(state?{db:state.db}:{}),...extra}}
+function posProjectSafely_(ss,s,previous){try{posViews_(ss,s,previous);return ''}catch(e){return 'Saved to POS State; reporting tabs need repair: '+e.message}}
 function posBackend_(req){
   const ss=SpreadsheetApp.openById(SHEET_ID);let state=posRead_(ss);
   if(req.action==='posLoad'){
     if(!state)return posResponse_(null,{mutationApplied:false});
-    const db=JSON.parse(JSON.stringify(state.db));
+    const previous=state,db=JSON.parse(JSON.stringify(state.db));
     if(posMergeCustomer_(ss,db)){
       posViews_(ss,state);
       state=posWriteState_(ss,state,db,Utilities.getUuid(),'Customer form','customerSync',posChanges_(state.db,db));
     }
-    const warning=posProjectSafely_(ss,state);
-    if(req.revision===state.revision)return {success:true,schema:POS_SCHEMA_,initialized:true,revision:state.revision,notModified:true,warning};
+    const warning=posProjectSafely_(ss,state,previous===state?null:previous);
+    if(req.revision===state.revision)return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:true,revision:state.revision,notModified:true,warning};
     return posResponse_(state,{warning,mutationApplied:!!req.mutationId&&(state.mutationId===req.mutationId||posFindMutation_(ss,req.mutationId))});
   }
   if(!['posInitialize','posCommit'].includes(req.action))throw Error('Unknown POS action');
@@ -155,10 +198,14 @@ function posBackend_(req){
   }
   if(req.action==='posInitialize'&&state||req.action==='posCommit'&&(!state||req.baseRevision!==state.revision))return {success:false,code:'CONFLICT',error:'Google Sheets has changed. Refresh before saving.',revision:state?.revision||0};
   if(!state&&POS_VIEWS_.some(name=>{const sh=ss.getSheetByName(name);return sh&&sh.getLastRow()>0}))throw Error('POS reporting sheets exist without a valid state; do not initialise over them.');
-  const next=posValidate_(req.db),op=req.action==='posInitialize'?'initialize':String(req.operation||'save').slice(0,60),device=String(req.device||'POS browser').slice(0,120);
+  const compact=req.action==='posCommit'&&!!req.patch;
+  if(compact&&req.db)throw Error('Ambiguous POS commit');
+  const next=compact?posPatch_(state.db,req.patch):posValidate_(req.db),op=req.action==='posInitialize'?'initialize':String(req.operation||'save').slice(0,60),device=String(req.device||'POS browser').slice(0,120);
   posCheckRemote_(ss,state?.db,next,op);
-  posMergeCustomer_(ss,next);
+  const merged=posMergeCustomer_(ss,next);
   const saved=posWriteState_(ss,state,next,req.mutationId,device,op,posChanges_(state?.db,next));
   if(op==='clearOrders'&&state){const sh=ss.getSheetByName(state.name);if(sh)sh.clearContents();SpreadsheetApp.flush()}
-  return posResponse_(saved,{applied:true,warning:posProjectSafely_(ss,saved)});
+  const warning=posProjectSafely_(ss,saved,state);
+  if(compact&&!merged)return {success:true,schema:POS_SCHEMA_,patchVersion:1,initialized:true,revision:saved.revision,mutationId:saved.mutationId,applied:true,patchAccepted:true,warning};
+  return posResponse_(saved,{applied:true,warning});
 }
